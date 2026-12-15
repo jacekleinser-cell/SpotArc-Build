@@ -1,0 +1,313 @@
+name: Mobile build
+
+# Builds a real Android APK on a Linux runner and an unsigned iOS IPA on a
+# macOS runner, then attaches both to the "mobile-latest" release.
+#
+# Runs in the public build-only repository; the application source is checked
+# out from the private SpotArc-Mobile repository with a read-only deploy key.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/mobile.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    # GitHub's Linux runners are nested VMs with no hardware CPU accelerator,
+    # so the emulator has to fall back to TCG software emulation. Without this
+    # flag it aborts with "-accel off is not supported".
+    env:
+      ANDROID_I_WANT_MY_TCG: "yes"
+    steps:
+      - name: Check out the private SpotArc Mobile source
+        uses: actions/checkout@v4
+        with:
+          repository: jacekleinser-cell/SpotArc-Mobile
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Briefcase
+        run: pip install briefcase
+      - name: Create, build and package the Android app
+        run: |
+          briefcase create android
+          briefcase build android
+          briefcase package android --adhoc-sign
+      - name: Collect APK
+        run: |
+          set -e
+          mkdir -p out
+          find . -name "*.apk" -exec cp {} out/ \;
+          echo "APKs found:"; find . -name "*.apk" | head -n 20
+          ls -la out || true
+      - name: Verify the APK launch structure
+        run: |
+          set -e
+          APK=$(ls out/*.apk | head -n1)
+          python - "$APK" <<'PY'
+          import io
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+          names = []
+          with zipfile.ZipFile(apk) as z:
+              for n in z.namelist():
+                  if not n.endswith(".imy"):
+                      continue
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(z.read(n))) as inner:
+                          names.extend(inner.namelist())
+                  except zipfile.BadZipFile:
+                      pass
+
+          def has(part):
+              return any(part in n for n in names)
+
+          checks = {
+              "spotarc_mobile/__main__ (launch entry point)": has("spotarc_mobile/__main__"),
+              "spotarc_mobile/app.py": has("spotarc_mobile/app.py"),
+              "vendored spotarc package": has("spotarc_mobile/spotarc/gui.py"),
+              "GUI assets": has("spotarc/gui/index.html"),
+          }
+          for label, ok in checks.items():
+              print(f"{'OK  ' if ok else 'MISS'} {label}")
+          if not all(checks.values()):
+              sys.exit("The APK would crash on launch: a required module is missing")
+          print("APK launch structure OK")
+          PY
+      - name: Launch the APK on an Android emulator
+        id: launch-test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          # TCG emulation is slow; give the boot plenty of room.
+          emulator-boot-timeout: 2400
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
+          # NOTE: this action runs *each line* of `script` as its own `sh -c`,
+          # so the whole check must be a single line: variables and if/fi
+          # blocks would otherwise not survive between lines.
+          script: >-
+            set -x; APK="$(ls out/*.apk | head -n1)"; echo "APK=$APK"; adb install -r "$APK";
+            adb shell am force-stop com.spotarc.spotarc_mobile || true;
+            adb shell monkey -p com.spotarc.spotarc_mobile -c android.intent.category.LAUNCHER 1;
+            sleep 40; adb logcat -d > logcat.txt || true;
+            if adb shell pidof com.spotarc.spotarc_mobile; then echo "App process is alive";
+            else echo "::error::SpotArc died during launch"; grep -E "FATAL EXCEPTION|AndroidRuntime|Chaquopy|Python|Traceback|spotarc" logcat.txt | tail -n 200 || true; exit 1; fi;
+            adb shell run-as com.spotarc.spotarc_mobile cat files/data/spotarc-mobile.log > app.log 2>/dev/null || true;
+            if [ -s app.log ]; then echo "=== app log ==="; cat app.log; fi;
+            if grep -q "FATAL EXCEPTION" logcat.txt; then echo "::error::FATAL EXCEPTION in logcat"; exit 1; fi;
+            echo "Launch smoke test OK"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spotarc-android-launch-logs
+          path: |
+            logcat.txt
+            app.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spotarc-android-apk
+          path: out/*.apk
+          if-no-files-found: warn
+      - name: Publish raw APK to GitHub releases
+        # Never overwrite the public download with a build that crashed on the
+        # emulator; the artifact upload above still keeps it for debugging.
+        if: ${{ always() && steps.launch-test.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          NOTES="Raw install files for SpotArc Mobile. The .apk and .ipa are attached directly (not zipped)."
+          gh release view mobile-latest >/dev/null 2>&1 || \
+            gh release create mobile-latest --title "SpotArc Mobile (latest)" --notes "$NOTES" --latest=false
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['tool']['briefcase']['version'])")
+          gh release view "mobile-v$VERSION" >/dev/null 2>&1 || \
+            gh release create "mobile-v$VERSION" --title "SpotArc Mobile v$VERSION" --notes "$NOTES" --latest=false || true
+          if ls out/*.apk >/dev/null 2>&1; then
+            APK=$(ls out/*.apk | head -n1)
+            gh release upload mobile-latest "$APK" --clobber
+            cp "$APK" "out/SpotArc-$VERSION.apk"
+            gh release upload "mobile-v$VERSION" "out/SpotArc-$VERSION.apk" --clobber
+            echo "Uploaded raw APK: SpotArc-$VERSION.apk"
+          else
+            echo "No APK produced this run."
+            exit 1
+          fi
+
+  ios:
+    name: iOS IPA (unsigned)
+    runs-on: macos-latest
+    steps:
+      - name: Check out the private SpotArc Mobile source
+        uses: actions/checkout@v4
+        with:
+          repository: jacekleinser-cell/SpotArc-Mobile
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Briefcase
+        run: pip install briefcase
+      - name: Create the iOS project and prepare the device dependencies
+        run: |
+          set -euo pipefail
+          briefcase create iOS
+          # A normal build generates the Xcode project, copies the icons, and
+          # installs the dependencies into venv-iphoneos-arm64 (the *device*
+          # venv). We then rebuild with xcodebuild for the device SDK below.
+          briefcase build iOS
+      - name: Allow ad-hoc device signing in the iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          SDK_PLISTS=$(find /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs -iname SDKSettings.plist -type f)
+          echo "SDK plists: $SDK_PLISTS"
+          cat > /tmp/patch_sdk.py <<'PY'
+          import plistlib, sys
+          path = sys.argv[1]
+          with open(path, "rb") as fh:
+              data = plistlib.load(fh)
+          defaults = data.setdefault("DefaultProperties", {})
+          # Xcode asserts these DefaultProperties values are strings/arrays,
+          # so use the same string form `PlistBuddy` writes ("YES"/"NO").
+          defaults["AD_HOC_CODE_SIGNING_ALLOWED"] = "YES"
+          defaults["CODE_SIGNING_REQUIRED"] = "NO"
+          defaults["ENTITLEMENTS_REQUIRED"] = "NO"
+          with open(path, "wb") as fh:
+              plistlib.dump(data, fh)
+          print("patched", path, defaults.get("AD_HOC_CODE_SIGNING_ALLOWED"))
+          PY
+          for f in $SDK_PLISTS; do sudo python3 /tmp/patch_sdk.py "$f"; done
+      - name: Build the .app for a real device (unsigned)
+        working-directory: build/spotarc_mobile/ios/xcode
+        run: |
+          set -euo pipefail
+          # Briefcase's default build targets the *simulator* (-sdk
+          # iphonesimulator), which installs on a real phone but crashes
+          # instantly. Build for the device SDK instead.
+          # Ad-hoc signing ("-") is required: the project's "Process Python
+          # libraries" phase runs codesign on each Python framework, so a blank
+          # identity fails. The IPA is re-signed by eSign/AltStore anyway.
+          xcodebuild build \
+            -project SpotArc.xcodeproj \
+            -configuration Debug \
+            -scheme SpotArc \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            SYMROOT="$PWD/build"
+          echo "=== built products ==="
+          ls -la build/Debug-iphoneos
+      - name: Package the unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/spotarc_mobile/ios/xcode/build/Debug-iphoneos/SpotArc.app"
+          test -d "$APP"
+          rm -rf payload out && mkdir -p payload/Payload out
+          cp -R "$APP" payload/Payload/
+          (cd payload && zip -qry "../out/SpotArc-unsigned.ipa" Payload)
+          ls -la out
+      - name: Verify the IPA is a real device build
+        run: |
+          set -euo pipefail
+          rm -rf verify && mkdir verify
+          unzip -q out/SpotArc-unsigned.ipa -d verify
+          EXE="verify/Payload/SpotArc.app/SpotArc"
+          echo "=== Mach-O build version ==="
+          vtool -show-build "$EXE"
+          if vtool -show-build "$EXE" | grep -qi 'simulator'; then
+            echo "::error::IPA contains a SIMULATOR build - it cannot run on a device"
+            exit 1
+          fi
+          echo "Platform is iOS (device) - OK"
+
+          APP="verify/Payload/SpotArc.app"
+          test -f "$APP/app/spotarc_mobile/__main__.py"
+          test -f "$APP/app/spotarc_mobile/app.py"
+          test -f "$APP/app/spotarc_mobile/spotarc/gui.py"
+          test -f "$APP/app/spotarc_mobile/spotarc/gui/index.html"
+          python - "$APP" <<'PY'
+          import sys
+          import types
+          from pathlib import Path
+
+          app = Path(sys.argv[1])
+          sys.path[:0] = [str(app / "app"), str(app / "app_packages")]
+
+          # Toga's real iOS modules are native; only the import surface is
+          # needed to prove the app module and vendored SpotArc package load.
+          toga = types.ModuleType("toga")
+          class _App: pass
+          class _WebView: pass
+          class _MainWindow: pass
+          toga.App, toga.WebView, toga.MainWindow = _App, _WebView, _MainWindow
+          sys.modules["toga"] = toga
+
+          import spotarc_mobile.__main__ as entry
+          from spotarc_mobile.app import _install_yaml_shim
+
+          # Exactly what the server thread does at launch, minus Toga.
+          _install_yaml_shim()
+          import spotarc
+          import spotarc.gui
+
+          spotarc_root = app / "app" / "spotarc_mobile" / "spotarc"
+          for p in spotarc_root.rglob("*.py"):
+              compile(p.read_text(encoding="utf-8"), str(p), "exec")
+
+          print("launch imports OK:", spotarc.__version__, "|", entry.__file__)
+          PY
+          echo "Launch structure + dependencies OK"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spotarc-ios-ipa
+          path: out/*.ipa
+          if-no-files-found: warn
+      - name: Publish raw IPA to GitHub releases
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          NOTES="Raw install files for SpotArc Mobile. The .apk and .ipa are attached directly (not zipped)."
+          gh release view mobile-latest >/dev/null 2>&1 || \
+            gh release create mobile-latest --title "SpotArc Mobile (latest)" --notes "$NOTES" --latest=false
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['tool']['briefcase']['version'])")
+          gh release view "mobile-v$VERSION" >/dev/null 2>&1 || \
+            gh release create "mobile-v$VERSION" --title "SpotArc Mobile v$VERSION" --notes "$NOTES" --latest=false || true
+          if ls out/*.ipa >/dev/null 2>&1; then
+            IPA=$(ls out/*.ipa | head -n1)
+            gh release upload mobile-latest "$IPA" --clobber
+            cp "$IPA" "out/SpotArc-$VERSION-unsigned.ipa"
+            gh release upload "mobile-v$VERSION" "out/SpotArc-$VERSION-unsigned.ipa" --clobber
+            echo "Uploaded raw IPA: SpotArc-$VERSION-unsigned.ipa"
+          else
+            echo "No IPA produced this run."
+            exit 1
+          fi
