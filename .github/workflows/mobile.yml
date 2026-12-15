@@ -137,6 +137,7 @@ jobs:
         if: ${{ always() && steps.launch-test.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           NOTES="Raw install files for SpotArc Mobile. The .apk and .ipa are attached directly (not zipped)."
@@ -293,6 +294,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -e
           NOTES="Raw install files for SpotArc Mobile. The .apk and .ipa are attached directly (not zipped)."
