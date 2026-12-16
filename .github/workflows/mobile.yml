@@ -8,12 +8,6 @@ name: Mobile build
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
-    paths:
-      - "src/**"
-      - "pyproject.toml"
-      - ".github/workflows/mobile.yml"
 
 permissions:
   contents: write
