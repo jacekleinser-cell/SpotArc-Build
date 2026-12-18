@@ -50,8 +50,10 @@ jobs:
           fi
           mkdir -p "$HOME/.android"
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android > /dev/null
+          keytool -list -alias androiddebugkey -keystore "$HOME/.android/debug.keystore" -storepass android > /dev/null
           echo "Pinned Android debug keystore in place."
+          # Show which key this is so builds can be compared across runs.
+          keytool -list -v -alias androiddebugkey -keystore "$HOME/.android/debug.keystore" -storepass android | grep -E "SHA256:" | head -n1
       - name: Install Briefcase
         run: pip install briefcase
       - name: Create, build and package the Android app
@@ -66,6 +68,43 @@ jobs:
           find . -name "*.apk" -exec cp {} out/ \;
           echo "APKs found:"; find . -name "*.apk" | head -n 20
           ls -la out || true
+      - name: Re-sign the APK with the pinned key
+        # Gradle's debug signing has been seen to ignore ~/.android/debug.keystore
+        # on the runner and mint a fresh key per build, which makes the next APK
+        # refuse to install over the old one. Signing the finished APK explicitly
+        # guarantees every build shares the pinned key and the Library survives.
+        run: |
+          set -e
+          APK=$(ls out/*.apk | head -n1)
+          KS="$HOME/.android/debug.keystore"
+          if [ ! -f "$KS" ]; then
+            echo "::error::Pinned keystore $KS is missing"
+            exit 1
+          fi
+          APKSIGNER=$(find /usr/local/lib/android /opt /home/runner /usr/lib/android-sdk \
+            -path '*/build-tools/*/apksigner' -type f 2>/dev/null | head -n1 || true)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in the Android SDK"
+            exit 1
+          fi
+          echo "Re-signing $APK with $APKSIGNER"
+          "$APKSIGNER" sign \
+            --ks "$KS" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out out/re-signed.apk "$APK"
+          mv out/re-signed.apk "$APK"
+          PINNED=$(keytool -list -v -alias androiddebugkey -keystore "$KS" -storepass android \
+            | awk '/SHA256:/{print $2; exit}' | tr -d ':' | tr 'A-F' 'a-f')
+          SIGNED=$("$APKSIGNER" verify --print-certs "$APK" \
+            | awk '/Signer #1 certificate SHA-256 digest:/{print $NF; exit}')
+          echo "Pinned key SHA-256: $PINNED"
+          echo "APK signer SHA-256: $SIGNED"
+          if [ -z "$PINNED" ] || [ "$PINNED" != "$SIGNED" ]; then
+            echo "::error::APK signer does not match the pinned Android debug key"
+            exit 1
+          fi
       - name: Verify the APK launch structure
         run: |
           set -e
