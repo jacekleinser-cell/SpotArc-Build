@@ -97,8 +97,9 @@ jobs:
           mv out/re-signed.apk "$APK"
           PINNED=$(keytool -list -v -alias androiddebugkey -keystore "$KS" -storepass android \
             | awk '/SHA256:/{print $2; exit}' | tr -d ':' | tr 'A-F' 'a-f')
-          SIGNED=$("$APKSIGNER" verify --print-certs "$APK" \
-            | awk '/Signer #1 certificate SHA-256 digest:/{print $NF; exit}')
+          VERIFY_OUT=$("$APKSIGNER" verify --print-certs "$APK" 2>&1 || true)
+          echo "$VERIFY_OUT"
+          SIGNED=$(printf '%s\n' "$VERIFY_OUT" | grep -oE '[0-9a-fA-F]{64}' | head -n1 | tr 'A-F' 'a-f' || true)
           echo "Pinned key SHA-256: $PINNED"
           echo "APK signer SHA-256: $SIGNED"
           if [ -z "$PINNED" ] || [ "$PINNED" != "$SIGNED" ]; then
